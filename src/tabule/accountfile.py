@@ -19,7 +19,7 @@ CONTEXT_PLACEHOLDER = "Descreva o negócio e o tipo de atendimento para orientar
 SKELETON = """\
 # Gerado por `tabule describe`. Revise o texto antes de usar o modo live.
 # Mantenha os nomes das opções entre aspas e com o valor EXATO do atributo no Chatwoot.
-# Descrição vazia impede a classificação até ser preenchida.
+# Opções sem descrição são ignoradas; com menos de 2 utilizáveis, as conversas vão para revisão.
 name: {name}
 mode: shadow                 # shadow: só registra | live: grava no Chatwoot
 inbox_ids: [{inbox_ids}]      # inboxes cujas conversas podem ser tabuladas

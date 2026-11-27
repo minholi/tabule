@@ -1,6 +1,6 @@
 # Copie para /etc/tabule/accounts/<id_da_conta>.yaml e ajuste.
 # Mantenha os nomes das opções entre aspas e com o valor EXATO do atributo no Chatwoot.
-# Descrição vazia impede a classificação até ser preenchida.
+# Opções sem descrição são ignoradas; com menos de 2 utilizáveis, as conversas vão para revisão.
 name: "Nome da conta (aparece nos logs)"
 mode: shadow                 # shadow: só registra | live: grava no Chatwoot
 inbox_ids: [16, 27, 37]      # inboxes cujas conversas podem ser tabuladas

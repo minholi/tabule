@@ -1,9 +1,7 @@
 import httpx
-import pytest
 
 from fakes import FakeChatwoot, FakeDecisions, choice_answer
 from tabule.chatwoot import ChatwootClient
-from tabule.classifier import OptionsMismatchError
 from tabule.config import AccountConfig, Settings
 from tabule.decisions import DecisionsClient
 from tabule.pipeline import Pipeline
@@ -49,14 +47,19 @@ def make_account(mode="live", threshold=0.8, descriptions=None):
     )
 
 
-def make_pipeline(tmp_path, *, conversation, answer=None, account=None, labels=None):
+def make_pipeline(tmp_path, *, conversation, answer=None, account=None, labels=None, definitions=None):
     settings = Settings(
         allowed_account_ids=(9,),
         chatwoot_base_url="https://omni.example",
         openai_api_key="sk-test",
     )
     account = account or make_account()
-    chatwoot = FakeChatwoot(conversation=conversation, messages=MESSAGES, definitions=DEFINITIONS, labels=labels)
+    chatwoot = FakeChatwoot(
+        conversation=conversation,
+        messages=MESSAGES,
+        definitions=DEFINITIONS if definitions is None else definitions,
+        labels=labels,
+    )
     decisions = FakeDecisions(answer)
     store = Store(tmp_path / "tabule.db")
     pipeline = Pipeline(
@@ -149,14 +152,50 @@ def test_reopened_conversation_is_not_classified(tmp_path):
     assert store.get_job(9, 101).status == "not_resolved"
 
 
-def test_option_without_description_blocks_classification(tmp_path):
-    pipeline, store, _, decisions = make_pipeline(
+def test_option_without_description_is_ignored(tmp_path):
+    definitions = [
+        {
+            "attribute_key": "tabulacao",
+            "attribute_display_type": "list",
+            "attribute_values": [
+                "RECUSA FINANCEIRO",
+                "PAROU DE RESPONDER PRODUTO",
+                "NOVA OPCAO",
+            ],
+        }
+    ]
+    pipeline, store, chatwoot, decisions = make_pipeline(
         tmp_path,
         conversation=make_conversation(),
         answer=choice_answer("RECUSA FINANCEIRO", 0.99),
-        account=make_account(descriptions={"RECUSA FINANCEIRO": "ok", "PAROU DE RESPONDER PRODUTO": ""}),
+        definitions=definitions,
     )
-    store.enqueue_webhook(9, 101, delivery_id=None, delay=0)
-    with pytest.raises(OptionsMismatchError, match="PAROU DE RESPONDER PRODUTO"):
-        pipeline.process(store.claim_next())
+    assert run_job(store, pipeline) == "accept"
+    request = decisions.requests[0]
+    assert [choice["value"] for choice in request["questions"][0]["choices"]] == [
+        "RECUSA FINANCEIRO",
+        "PAROU DE RESPONDER PRODUTO",
+    ]
+    assert "fora de uso: NOVA OPCAO" in request["questions"][0]["instructions"]
+    assert chatwoot.attribute_writes == [
+        {"custom_attributes": {"tabulacao": "RECUSA FINANCEIRO"}, "merge": True}
+    ]
+
+
+def test_less_than_two_usable_options_goes_to_review(tmp_path):
+    pipeline, store, chatwoot, decisions = make_pipeline(
+        tmp_path,
+        conversation=make_conversation(),
+        answer=choice_answer("RECUSA FINANCEIRO", 0.99),
+        account=make_account(descriptions={"RECUSA FINANCEIRO": "ok"}),
+    )
+    assert run_job(store, pipeline) == "review"
     assert decisions.requests == []
+    assert chatwoot.attribute_writes == []
+    assert chatwoot.label_writes == [["tabulacao-revisar"]]
+    job = store.get_job(9, 101)
+    assert job.status == "done"
+    assert job.note == "revisão: opções utilizáveis insuficientes"
+    decision = store.list_decisions(9)[0]
+    assert decision["action"] == "review_labeled"
+    assert "menos de 2 opções" in decision["reason"]

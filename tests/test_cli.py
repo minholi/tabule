@@ -110,6 +110,62 @@ def test_describe_dry_run_does_not_write(tmp_path, monkeypatch):
     assert not (tmp_path / "9.yaml").exists()
 
 
+def test_check_account_warns_about_ignored_options_and_errors_when_too_few(monkeypatch):
+    from tabule import cli
+    from tabule.config import Settings
+
+    settings = Settings.from_env(
+        {
+            "TABULE_ALLOWED_ACCOUNT_IDS": "9",
+            "TABULE_CHATWOOT_BASE_URL": "https://omni.example",
+        },
+        require_openai=False,
+    )
+    account = AccountConfig(
+        id=9,
+        name="FDC",
+        mode="shadow",
+        inbox_ids=frozenset({16}),
+        attribute_key="tabulacao",
+        review_label="tabulacao-revisar",
+        confidence_threshold=0.8,
+        context="",
+        options={"RECUSA FINANCEIRO": "Recusou."},
+        api_token="tok",
+        webhook_secret="sec",
+    )
+    definitions = [
+        {
+            "attribute_key": "tabulacao",
+            "attribute_display_type": "list",
+            "attribute_values": ["RECUSA FINANCEIRO", "NOVA OPCAO"],
+        }
+    ]
+
+    class FakeClient:
+        def account_membership(self):
+            return {"role": "administrator"}
+
+        def attribute_definitions(self):
+            return definitions
+
+        def account_labels(self):
+            return [{"title": "tabulacao-revisar"}]
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(cli, "_client", lambda *_: FakeClient())
+    results = cli._check_account(settings, account)
+    assert (
+        "AVISO",
+        "opções do Chatwoot sem descrição no YAML (não serão usadas): NOVA OPCAO",
+    ) in results
+    assert any(
+        level == "ERRO" and "apenas 1 opção" in message for level, message in results
+    )
+
+
 def test_check_webhook_tolerates_trailing_slash_and_lists_found_urls():
     from tabule import cli
     from tabule.config import Settings

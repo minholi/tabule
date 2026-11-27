@@ -2,7 +2,7 @@
 
 Tabulação automática de conversas do Chatwoot.
 
-Quando uma conversa é resolvida, o `tabule` lê a transcrição, pede à API Decisions da OpenAI a opção certa do atributo `tabulacao` (com as opções lidas do próprio Chatwoot) e grava o resultado. Se a confiança for baixa, a conversa recebe a label `tabulacao-revisar` e fica para revisão humana.
+Quando uma conversa é resolvida, o `tabule` lê a transcrição, pede à API Decisions da OpenAI a opção certa do atributo `tabulacao` (entre as opções do Chatwoot que têm descrição no YAML) e grava o resultado. Se a confiança for baixa, a conversa recebe a label `tabulacao-revisar` e fica para revisão humana.
 
 ## Como funciona
 
@@ -11,7 +11,7 @@ Quando uma conversa é resolvida, o `tabule` lê a transcrição, pede à API De
 3. Depois de `TABULE_RESOLUTION_DELAY_SECONDS` (padrão 60 s), o worker:
    - confirma que a conversa continua resolvida e sem tabulação;
    - monta a transcrição com todas as mensagens (paginando a API), incluindo notas internas e templates enviados;
-   - classifica com a Decisions, usando as opções do Chatwoot e as descrições do arquivo da conta;
+   - classifica com a Decisions, usando as opções do Chatwoot que têm descrição no arquivo da conta;
    - no modo `shadow`, só registra a decisão; no modo `live`, grava `tabulacao` (com `merge: true`) ou adiciona a label de revisão.
 4. A cada 15 min, a reconciliação procura conversas resolvidas nas últimas 24 h sem tabulação que ainda não entraram na fila (cobre webhooks perdidos, porque o Chatwoot não reenvia).
 
@@ -77,8 +77,10 @@ options:
 ```
 
 - Os nomes das opções devem ser **exatamente** os valores do atributo no Chatwoot. Ponha entre aspas (no YAML, `SIM`, `NÃO`, `ON` e `OFF` sem aspas viram booleanos).
-- Toda opção do Chatwoot precisa de descrição (o `tabule describe` gera um rascunho). Descrição vazia impede a classificação daquela conta até ser preenchida. O `tabule check` aponta quais faltam.
+- O YAML é a lista de opções que a IA pode escolher. Opção que existe no Chatwoot mas não tem descrição no YAML é **ignorada** (aviso no `tabule check` e no log); ela só passa a ser usada depois de ganhar descrição (`tabule describe` ou manual).
+- Se sobrarem menos de 2 opções utilizáveis, as conversas são marcadas com `tabulacao-revisar` em vez de falharem.
 - Opções com descrição mas inexistentes no Chatwoot geram aviso no `check`.
+- O YAML é lido quando o serviço inicia; depois de editar, reinicie o `tabule` para valer.
 
 ## Comandos
 
@@ -87,7 +89,7 @@ options:
 | `tabule check` | Valida token, papel do usuário, atributo e opções, label de revisão e webhook (URL, assinatura e secret). Sai com código 1 se houver erro. |
 | `tabule serve` | Sobe o serviço (webhook, fila e reconciliação). É o que o systemd executa. |
 | `tabule status` | Mostra a fila e as decisões das últimas 24 h. |
-| `tabule describe --account 9 --about "..."` | Gera, com a OpenAI, o `context` e as descrições das opções do YAML da conta, a partir dos nomes das opções (lidos do Chatwoot) e do texto livre de `--about`. **Não sobrescreve** o que já está preenchido (`--force` regenera tudo; `--dry-run` só mostra). Se o YAML não existe, cria um em `shadow` (exige `--inbox-ids`, aceita `--name`). Faz backup em `<id>.yaml.bak`. O texto é um rascunho: revise. |
+| `tabule describe --account 9 --about "..."` | Gera, com a OpenAI, o `context` e as descrições das opções do YAML da conta, a partir dos nomes das opções (lidos do Chatwoot) e do texto livre de `--about`. **Não sobrescreve** o que já está preenchido (`--force` regenera tudo; `--dry-run` só mostra). Se o YAML não existe, cria um em `shadow` (exige `--inbox-ids`, aceita `--name`). Ele também adiciona descrições para opções do Chatwoot ausentes no YAML; se você removeu opções de propósito, revise o arquivo depois. Faz backup em `<id>.yaml.bak`. O texto é um rascunho: revise. |
 | `tabule backfill --account 9 --days 30` | Enfileira conversas resolvidas sem tabulação. Reprocessa as que já estavam na fila como concluídas, então pode ser rodado de novo ao passar de `shadow` para `live`. |
 | `tabule evaluate --account 9 --sample 40` | Compara a IA com tabulações **feitas por pessoas** (ignora o que a IA gravou), sem gravar nada. Mostra cobertura e concordância por limiar, para escolher `confidence_threshold`. |
 | `tabule revert --account 9 --since 2026-10-17` | Mostra o que seria desfeito. Com `--execute`, limpa `tabulacao` nas conversas que a IA gravou, só se o valor atual ainda for o da IA. |
@@ -164,7 +166,7 @@ Assumindo Ubuntu, Chatwoot instalado a partir do script oficial (nginx na frente
 
 7. **Webhook por conta**: em Configurações → Integrações → Webhooks, para cada conta permitida, use a URL `https://omni.maisa.educa.dev.br/tabule/webhook/<id>` e assine **somente** `conversation_status_changed`. Copie o campo `secret` para `TABULE_ACCOUNT_<id>_WEBHOOK_SECRET` e reinicie o serviço.
 
-8. **Verificação final**: `sudo -u tabule /opt/tabule/.venv/bin/tabule check` deve terminar em "Tudo certo.".
+8. **Verificação final**: `sudo -u tabule /opt/tabule/.venv/bin/tabule check` deve terminar sem erros (pode haver avisos).
 
 9. **Teste ponta a ponta**: resolva uma conversa de teste em uma inbox da lista. Em `journalctl -u tabule` deve aparecer o enfileiramento e, em seguida, a decisão (`would_write`, `would_review` etc.). Se a entrega falhar, procure `Invalid webhook URL` em `journalctl -u chatwoot-worker.1.service`. Isso indica que o DNS do domínio resolve para IP privado.
 
@@ -185,7 +187,8 @@ Para adicionar uma conta depois: adicione o id em `TABULE_ALLOWED_ACCOUNT_IDS`, 
 
 ## Operação
 
-- **Jobs com falha**: `tabule status` mostra jobs `failed`. Corrija a causa (token, descrição, opção) e rode `tabule backfill` no período.
+- **Jobs com falha**: `tabule status` mostra jobs `failed`. Corrija a causa (token, permissão, atributo) e rode `tabule backfill` no período.
+- **Opções ignoradas**: o `tabule check` mostra `AVISO` para opções do Chatwoot sem descrição no YAML. Rode `tabule describe` ou adicione a descrição manualmente; se a remoção foi intencional, o aviso pode ser ignorado.
 - **Webhook perdido** (serviço parado, por exemplo): a reconciliação cobre as últimas 24 h. Para períodos maiores, use `backfill`.
 - **Upgrade do Chatwoot**: confira depois se o bloco do nginx continua no lugar.
 - **Dados pessoais**: a transcrição vai para a OpenAI. Confirme DPA/ZDR da conta antes do modo `live`.
@@ -193,5 +196,5 @@ Para adicionar uma conta depois: adicione o id em `TABULE_ALLOWED_ACCOUNT_IDS`, 
 ## Limitações conhecidas
 
 - Um único processo com fila em SQLite. É suficiente para o volume esperado, mas não escala horizontalmente.
-- As opções do atributo são lidas do Chatwoot e ficam em cache por 10 min.
+- As opções do atributo são lidas do Chatwoot (cache de 10 min) e filtradas pelas descrições do YAML.
 - Os testes automatizados usam Chatwoot e OpenAI simulados. A primeira validação com as APIs reais é o `check` e o modo `shadow` no servidor.

@@ -6,7 +6,7 @@ import time
 from typing import Any, Callable, Mapping
 
 from .chatwoot import ChatwootClient, attribute_options
-from .classifier import Outcome, build_choices, build_instructions, decide
+from .classifier import MIN_CHOICES, ChoiceSet, Outcome, build_choices, build_instructions, decide
 from .config import AccountConfig, Settings
 from .decisions import DecisionsClient
 from .store import Job, Store
@@ -47,21 +47,34 @@ class Pipeline:
         self._clock = clock
         self._lock = threading.RLock()
         self._clients: dict[int, ChatwootClient] = {}
-        self._options: dict[int, tuple[float, list[str]]] = {}
+        self._options: dict[int, tuple[float, ChoiceSet]] = {}
 
     def client(self, account: AccountConfig) -> ChatwootClient:
         if account.id not in self._clients:
             self._clients[account.id] = self._client_factory(account)
         return self._clients[account.id]
 
-    def options(self, account: AccountConfig) -> list[str]:
+    def options(self, account: AccountConfig) -> ChoiceSet:
         now = self._clock()
         cached = self._options.get(account.id)
         if cached is not None and now - cached[0] < OPTIONS_TTL_SECONDS:
             return cached[1]
         values = attribute_options(self.client(account).attribute_definitions(), account.attribute_key)
-        self._options[account.id] = (now, values)
-        return values
+        choice_set = build_choices(values, account.options)
+        if choice_set.ignored:
+            logger.warning(
+                "conta=%s opções do Chatwoot sem descrição no YAML (ignoradas): %s",
+                account.id,
+                "; ".join(choice_set.ignored),
+            )
+        if len(choice_set.values) < MIN_CHOICES:
+            logger.warning(
+                "conta=%s tem %s opção(ões) utilizável(is); conversas irão para revisão",
+                account.id,
+                len(choice_set.values),
+            )
+        self._options[account.id] = (now, choice_set)
+        return choice_set
 
     def close(self) -> None:
         with self._lock:
@@ -112,8 +125,20 @@ class Pipeline:
         if _filled(_attribute(conversation, account.attribute_key)):
             self._store.mark(job, "done", "já tabulada")
             return "skipped"
-        values = self.options(account)
-        choices = build_choices(values, account.options)
+        choice_set = self.options(account)
+        if len(choice_set.values) < MIN_CHOICES:
+            ignored_names = "; ".join(choice_set.ignored)
+            ignored = f" (ignoradas: {ignored_names})" if ignored_names else ""
+            outcome = Outcome(
+                "review",
+                None,
+                None,
+                [],
+                f"menos de {MIN_CHOICES} opções utilizáveis no YAML{ignored}",
+            )
+            self._apply(client, account, job, outcome)
+            self._store.mark(job, "done", "revisão: opções utilizáveis insuficientes")
+            return outcome.action
         transcript = build_transcript(
             client.iter_messages(job.display_id),
             max_chars=self._settings.max_transcript_chars,
@@ -122,10 +147,10 @@ class Pipeline:
         if transcript:
             answer = self._decisions.choose(
                 transcript=transcript,
-                instructions=build_instructions(account.context),
-                choices=choices,
+                instructions=build_instructions(account.context, excluded=choice_set.ignored),
+                choices=choice_set.items,
             )
-            outcome = decide(answer, valid_values=values, threshold=account.confidence_threshold)
+            outcome = decide(answer, valid_values=choice_set.values, threshold=account.confidence_threshold)
         else:
             outcome = Outcome("review", None, None, [], "conversa sem mensagens")
         self._apply(client, account, job, outcome)

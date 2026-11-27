@@ -1,17 +1,34 @@
-import pytest
-
-from tabule.classifier import OptionsMismatchError, build_choices, decide
+from tabule.classifier import build_choices, build_instructions, decide
 from tabule.decisions import ChoiceAnswer
 
 
-def test_build_choices_requires_description_for_every_option():
-    with pytest.raises(OptionsMismatchError, match="RECUSA X"):
-        build_choices(["RECUSA X", "OUTRA"], {"RECUSA X": "", "OUTRA": "descrição"})
+def test_build_choices_ignores_options_without_description():
+    result = build_choices(["RECUSA X", "OUTRA"], {"RECUSA X": "", "OUTRA": "descrição"})
+    assert result.values == ["OUTRA"]
+    assert result.items == [{"value": "OUTRA", "description": "descrição"}]
+    assert result.ignored == ["RECUSA X"]
 
 
 def test_build_choices_keeps_order_from_chatwoot():
-    choices = build_choices(["B", "A"], {"A": "da A", "B": "da B"})
-    assert choices == [{"value": "B", "description": "da B"}, {"value": "A", "description": "da A"}]
+    result = build_choices(["B", "A"], {"A": "da A", "B": "da B"})
+    assert result.values == ["B", "A"]
+    assert result.items == [{"value": "B", "description": "da B"}, {"value": "A", "description": "da A"}]
+    assert result.ignored == []
+
+
+def test_build_choices_allows_no_usable_options():
+    result = build_choices(["A", "B"], {"A": " ", "B": ""})
+    assert result.values == []
+    assert result.items == []
+    assert result.ignored == ["A", "B"]
+
+
+def test_instructions_mention_excluded_options_and_refusal():
+    text = build_instructions("Pós-graduação.", excluded=["FORA DE USO"])
+    assert "Pós-graduação." in text
+    assert "fora de uso: FORA DE USO" in text
+    assert "recuse a classificação" in text
+    assert "fora de uso" not in build_instructions("Pós-graduação.")
 
 
 def test_refusal_goes_to_review():

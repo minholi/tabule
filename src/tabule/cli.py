@@ -15,7 +15,7 @@ import uvicorn
 from . import accountfile
 from .app import build_pipeline, create_app
 from .chatwoot import WEBHOOK_EVENT, ChatwootClient, ChatwootError, RemoteConfigError, attribute_options
-from .classifier import build_choices, build_instructions
+from .classifier import MIN_CHOICES, build_choices, build_instructions
 from .config import AccountConfig, ConfigError, Settings, load_accounts
 from .decisions import DecisionsClient
 from .describer import DescriberError, DescriptionWriter
@@ -78,10 +78,27 @@ def _check_account(settings: Settings, account: AccountConfig) -> list[tuple[str
         results.append(("OK" if role == "administrator" else "AVISO", f"papel do usuário: {role}"))
         values = attribute_options(client.attribute_definitions(), account.attribute_key)
         results.append(("OK", f"atributo '{account.attribute_key}' com {len(values)} opções"))
-        missing = [value for value in values if not account.options.get(value, "").strip()]
-        if missing:
-            results.append(("ERRO", "opções sem descrição: " + "; ".join(missing)))
-        unknown = [value for value in account.options if value not in values]
+        choice_set = build_choices(values, account.options)
+        if choice_set.ignored:
+            results.append(
+                (
+                    "AVISO",
+                    "opções do Chatwoot sem descrição no YAML (não serão usadas): " + "; ".join(choice_set.ignored),
+                )
+            )
+        if len(choice_set.values) < MIN_CHOICES:
+            results.append(
+                (
+                    "ERRO",
+                    f"apenas {len(choice_set.values)} opção(ões) utilizável(is) no YAML; "
+                    "as conversas irão para revisão",
+                )
+            )
+        unknown = [
+            value
+            for value, description in account.options.items()
+            if value not in values and str(description or "").strip()
+        ]
         if unknown:
             results.append(("AVISO", "descrições de opções que não existem no Chatwoot: " + "; ".join(unknown)))
         titles = {label.get("title") for label in client.account_labels()}
@@ -104,6 +121,7 @@ def _check_account(settings: Settings, account: AccountConfig) -> list[tuple[str
 
 def cmd_check(settings: Settings, accounts: Mapping[int, AccountConfig], errors: Mapping[int, str]) -> int:
     failures = 0
+    warnings = 0
     for account_id in settings.allowed_account_ids:
         if account_id in errors:
             print(f"[ERRO] conta {account_id}: {errors[account_id]}")
@@ -115,7 +133,14 @@ def cmd_check(settings: Settings, accounts: Mapping[int, AccountConfig], errors:
             print(f"  [{level}] {message}")
             if level == "ERRO":
                 failures += 1
-    print("Tudo certo." if failures == 0 else f"{failures} problema(s) encontrado(s).")
+            elif level == "AVISO":
+                warnings += 1
+    if failures:
+        print(f"{failures} problema(s) encontrado(s).")
+    elif warnings:
+        print(f"Nenhum erro; {warnings} aviso(s).")
+    else:
+        print("Tudo certo.")
     return 1 if failures else 0
 
 
@@ -210,9 +235,22 @@ def cmd_evaluate(settings: Settings, accounts: Mapping[int, AccountConfig], args
     store = Store(settings.db_path)
     try:
         values = attribute_options(client.attribute_definitions(), account.attribute_key)
-        choices = build_choices(values, account.options)
+        choice_set = build_choices(values, account.options)
+        if choice_set.ignored:
+            print(
+                "Aviso: opções do Chatwoot sem descrição no YAML (não avaliadas): "
+                + "; ".join(choice_set.ignored)
+            )
+        if len(choice_set.values) < MIN_CHOICES:
+            print(
+                f"Erro: apenas {len(choice_set.values)} opção(ões) utilizável(is) no YAML; nada a avaliar.",
+                file=sys.stderr,
+            )
+            return 1
         ai_written = {row["display_id"] for row in store.written_decisions(account.id, since=0)}
-        sample = _sample_human_tabulated(client, account, values, args.sample, args.pages, ai_written)
+        sample = _sample_human_tabulated(
+            client, account, choice_set.values, args.sample, args.pages, ai_written
+        )
         rows: list[EvalRow] = []
         for conversation in sample:
             transcript = build_transcript(
@@ -224,8 +262,8 @@ def cmd_evaluate(settings: Settings, accounts: Mapping[int, AccountConfig], args
                 continue
             answer = decisions.choose(
                 transcript=transcript,
-                instructions=build_instructions(account.context),
-                choices=choices,
+                instructions=build_instructions(account.context, excluded=choice_set.ignored),
+                choices=choice_set.items,
             )
             rows.append(
                 EvalRow(
@@ -239,7 +277,7 @@ def cmd_evaluate(settings: Settings, accounts: Mapping[int, AccountConfig], args
         client.close()
         decisions.close()
         store.close()
-    _print_evaluation(rows, set(values))
+    _print_evaluation(rows, set(choice_set.values))
     return 0
 
 

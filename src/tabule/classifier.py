@@ -1,26 +1,43 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Mapping
+from typing import Any, Mapping, Sequence
 
 from .decisions import ChoiceAnswer
 
-
-class OptionsMismatchError(Exception):
-    pass
+MIN_CHOICES = 2
 
 
-def build_choices(remote_values: list[str], descriptions: Mapping[str, str]) -> list[dict[str, str]]:
-    if len(remote_values) < 2:
-        raise OptionsMismatchError("o atributo precisa ter pelo menos 2 opções")
-    missing = [value for value in remote_values if not descriptions.get(value, "").strip()]
-    if missing:
-        raise OptionsMismatchError("opções sem descrição no arquivo da conta: " + "; ".join(missing))
-    return [{"value": value, "description": descriptions[value]} for value in remote_values]
+@dataclass(frozen=True)
+class ChoiceSet:
+    values: list[str]
+    items: list[dict[str, str]]
+    ignored: list[str] = field(default_factory=list)
 
 
-def build_instructions(context: str) -> str:
-    return (
+def build_choices(remote_values: list[str], descriptions: Mapping[str, str]) -> ChoiceSet:
+    """Cruza as opções do Chatwoot com as descrições do YAML.
+
+    O YAML é a lista de opções que a IA pode escolher. Opções que existem no
+    Chatwoot mas não têm descrição no YAML ficam em `ignored` e não são
+    enviadas à Decisions.
+    """
+    usable: list[str] = []
+    ignored: list[str] = []
+    for value in remote_values:
+        if str(descriptions.get(value) or "").strip():
+            usable.append(value)
+        else:
+            ignored.append(value)
+    return ChoiceSet(
+        values=usable,
+        items=[{"value": value, "description": str(descriptions[value]).strip()} for value in usable],
+        ignored=ignored,
+    )
+
+
+def build_instructions(context: str, *, excluded: Sequence[str] = ()) -> str:
+    text = (
         "Você classifica conversas de atendimento que já foram encerradas. "
         f"Contexto do atendimento: {context} "
         "Escolha a única opção que descreve melhor o desfecho da conversa, seguindo a descrição de cada opção. "
@@ -28,6 +45,14 @@ def build_instructions(context: str) -> str:
         "Mensagens marcadas como 'Modelo enviado' são abordagens automáticas da equipe; "
         "'Nota interna' são anotações feitas pelos atendentes. Não invente informações."
     )
+    if excluded:
+        names = "; ".join(excluded)
+        text += (
+            f" As opções a seguir existem no campo, mas estão fora de uso: {names}. "
+            "Não escolha nenhuma delas; se o desfecho da conversa se encaixar apenas em uma opção fora de uso, "
+            "recuse a classificação."
+        )
+    return text
 
 
 @dataclass(frozen=True)
